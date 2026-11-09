@@ -1,0 +1,23 @@
+#!/bin/sh
+# Copy the newest screenshot in $HOME/Screenshots to the clipboard.
+# Called by launchd (WatchPaths on that folder); also safe to run by hand.
+# ponytail: newest-file + 60s freshness window; widen if you rename captures.
+set -u
+sleep 1   # let screencapture finish writing
+
+newest=$(find "$HOME/Screenshots" -maxdepth 1 -type f \
+  \( -name '*.png' -o -name '*.jpg' -o -name '*.jpeg' -o -name '*.heic' \) \
+  -print0 2>/dev/null | xargs -0 ls -t 2>/dev/null | head -1)
+
+[ -n "${newest:-}" ] || exit 0
+age=$(( $(date +%s) - $(stat -f %m "$newest") ))
+[ "$age" -le 60 ] || exit 0
+
+osascript -e "set the clipboard to (read (POSIX file \"$newest\") as «class PNGf»)" 2>/dev/null && exit 0
+
+# non-PNG formats need a conversion first
+tmp=$(mktemp -t sshot).png
+sips -s format png "$newest" --out "$tmp" >/dev/null 2>&1 &&
+  osascript -e "set the clipboard to (read (POSIX file \"$tmp\") as «class PNGf»)" 2>/dev/null
+rm -f "$tmp"
+exit 0
