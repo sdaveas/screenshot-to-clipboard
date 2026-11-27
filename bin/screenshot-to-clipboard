@@ -1,23 +1,92 @@
 #!/bin/sh
-# Copy the newest screenshot in $HOME/Screenshots to the clipboard.
-# Called by launchd (WatchPaths on that folder); also safe to run by hand.
-# ponytail: newest-file + 60s freshness window; widen if you rename captures.
+# Put the newest screenshot in $HOME/Screenshots on the clipboard, as BOTH a
+# PNG image and the file path as text -- terminals only paste text, GUI apps
+# take the image.
+#
+# `screenshot-to-clipboard`        one shot, copy the newest fresh screenshot
+# `screenshot-to-clipboard --watch` stay resident, copy each new screenshot
+#                                   (launchd KeepAlive -- WatchPaths cost ~6s)
+# Log -> /tmp/com.stelios.screenshot-clipboard.err
+# ponytail: dir mtime as the change signal, poll every 0.3s, one stat each tick.
 set -u
-sleep 1   # let screencapture finish writing
+log() { echo "$(date '+%F %T') $*" >&2; }
+dir="$HOME/Screenshots"
 
-newest=$(find "$HOME/Screenshots" -maxdepth 1 -type f \
-  \( -name '*.png' -o -name '*.jpg' -o -name '*.jpeg' -o -name '*.heic' \) \
-  -print0 2>/dev/null | xargs -0 ls -t 2>/dev/null | head -1)
+newest_shot() {
+  find "$dir" -maxdepth 1 -type f \
+    \( -name '*.png' -o -name '*.jpg' -o -name '*.jpeg' -o -name '*.heic' \) \
+    -print0 2>/dev/null | xargs -0 ls -t 2>/dev/null | head -1
+}
 
-[ -n "${newest:-}" ] || exit 0
-age=$(( $(date +%s) - $(stat -f %m "$newest") ))
-[ "$age" -le 60 ] || exit 0
+# $1 = file holding the PNG bytes, $2 = path to expose as text ("" = image only)
+set_clip() {
+  osascript -l JavaScript -e '
+    ObjC.import("AppKit");
+    function run(argv) {
+      var pb = $.NSPasteboard.generalPasteboard;
+      var text = argv[1];
+      var types = text ? [$.NSPasteboardTypePNG, $.NSPasteboardTypeString] : [$.NSPasteboardTypePNG];
+      pb.clearContents;
+      pb.declareTypesOwner($(types), $());
+      var data = $.NSData.dataWithContentsOfFile(argv[0]);
+      if (data.isNil()) throw new Error("unreadable: " + argv[0]);
+      pb.setDataForType(data, $.NSPasteboardTypePNG);
+      if (text) pb.setStringForType(text, $.NSPasteboardTypeString);
+      return pb.changeCount;
+    }' "$1" "${2:-}"
+}
 
-osascript -e "set the clipboard to (read (POSIX file \"$newest\") as «class PNGf»)" 2>/dev/null && exit 0
+copy_shot() {
+  newest="$1"
+  text="$2"
+  age=$(( $(date +%s) - $(stat -f %m "$newest") ))
+  [ "$age" -le 90 ] || { log "skip stale: $newest (${age}s)"; return 0; }
 
-# non-PNG formats need a conversion first
-tmp=$(mktemp -t sshot).png
-sips -s format png "$newest" --out "$tmp" >/dev/null 2>&1 &&
-  osascript -e "set the clipboard to (read (POSIX file \"$tmp\") as «class PNGf»)" 2>/dev/null
-rm -f "$tmp"
+  # screencapture creates the file before it is complete; reading a half-written
+  # PNG fails, so wait until the size stops changing.
+  prev=-1
+  i=0
+  while [ "$i" -lt 60 ]; do
+    size=$(stat -f %z "$newest" 2>/dev/null || echo 0)
+    [ "$size" -gt 0 ] && [ "$size" = "$prev" ] && break
+    prev=$size
+    i=$((i + 1))
+    sleep 0.05
+  done
+
+  cc_start=$(osascript -l JavaScript -e 'ObjC.import("AppKit"); $.NSPasteboard.generalPasteboard.changeCount')
+
+  if set_clip "$newest" "$text" 2>/dev/null; then
+    log "copied image${text:+ + path}: $newest (${size}B)"
+    return 0
+  fi
+
+  # JPEG/HEIC needs converting before it can go on the pasteboard as PNG
+  tmp=$(mktemp -t sshot).png
+  if sips -s format png "$newest" --out "$tmp" >/dev/null 2>&1 &&
+     set_clip "$tmp" "$text" 2>/dev/null; then
+    log "copied image (converted)${text:+ + path}: $newest"
+  else
+    log "FAILED to copy: $newest (pasteboard was cc=$cc_start)"
+  fi
+  rm -f "$tmp"
+  return 0
+}
+
+if [ "${1:-}" = "--watch" ]; then
+  log "watch start: $dir"
+  last_file=""
+  while :; do
+    newest=$(newest_shot)
+    if [ -n "${newest:-}" ] && [ "$newest" != "$last_file" ]; then
+      last_file=$newest
+      copy_shot "$newest" "$newest"
+    fi
+    sleep 0.3
+  done
+fi
+
+newest=$(newest_shot)
+[ -n "${newest:-}" ] || { log "no screenshots found"; exit 0; }
+copy_shot "$newest" "$newest"
 exit 0

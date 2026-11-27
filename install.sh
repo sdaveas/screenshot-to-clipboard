@@ -3,6 +3,9 @@
 #   ./install.sh            install for the current user
 #   ./install.sh check      install + prove the clipboard round-trip works
 #   ./install.sh uninstall  remove the agent and the capture-location setting
+#
+# The live script is a symlink into this repo, so the repo is the source of
+# truth: edit bin/screenshot-to-clipboard and the running copy changes with it.
 set -eu
 
 LABEL=com.stelios.screenshot-clipboard
@@ -14,8 +17,9 @@ UID_N=$(id -u)
 
 install_all() {
   mkdir -p "$DEST" "$(dirname "$BIN")" "$(dirname "$PLIST")"
-  install -m 755 "$REPO/bin/screenshot-to-clipboard" "$BIN"
+  ln -sfn "$REPO/bin/screenshot-to-clipboard" "$BIN"
 
+  # generated, not linked: launchd can't expand $HOME in ProgramArguments
   cat > "$PLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -26,10 +30,12 @@ install_all() {
   <array>
     <string>/bin/sh</string>
     <string>$BIN</string>
+    <string>--watch</string>
   </array>
-  <key>WatchPaths</key>
-  <array><string>$DEST</string></array>
-  <key>RunAtLoad</key><false/>
+  <key>KeepAlive</key><true/>
+  <key>RunAtLoad</key><true/>
+  <key>ThrottleInterval</key><integer>1</integer>
+  <key>ProcessType</key><string>Interactive</string>
   <key>StandardErrorPath</key><string>/tmp/$LABEL.err</string>
 </dict>
 </plist>
@@ -41,6 +47,9 @@ EOF
   # Screenshots must live outside ~/Desktop|Documents|Downloads: launchd runs
   # without TCC consent there and would read an empty folder.
   defaults write com.apple.screencapture location "$DEST"
+  # The floating thumbnail holds the file ~6s before it is saved, which is a
+  # 6s window where the clipboard still holds the previous screenshot.
+  defaults write com.apple.screencapture show-thumbnail -bool false
   killall SystemUIServer 2>/dev/null || true
 
   echo "installed: captures land in $DEST and land on the clipboard"
@@ -54,11 +63,12 @@ check() {
   [ -f "$src" ] || src=$(find /System/Library/Desktop\ Pictures -name '*.png' | head -1)
   sips -s format png "$src" --out "$DEST/Screenshot check.png" >/dev/null
   osascript -e 'set the clipboard to ""'
-  sleep 14   # launchd throttles job starts to 10s
+  sleep 3   # KeepAlive poll is 0.3s; allow for job start
   info=$(osascript -e 'clipboard info')
+  pngf=$(osascript -l JavaScript -e 'ObjC.import("AppKit"); $.NSPasteboard.generalPasteboard.dataForType($.NSPasteboardTypePNG).isNil() ? "no" : "yes"')
   rm -f "$DEST/Screenshot check.png"
-  case "$info" in
-    *PNGf*) echo "PASS: clipboard holds a PNG" ;;
+  case "$pngf:$info" in
+    yes:*PNGf*) echo "PASS: clipboard holds a PNG" ;;
     *) echo "FAIL: clipboard is $info"; echo "try: launchctl kickstart -k gui/$UID_N/$LABEL; cat /tmp/$LABEL.err"; exit 1 ;;
   esac
 }
@@ -67,6 +77,7 @@ uninstall_all() {
   launchctl bootout "gui/$UID_N/$LABEL" 2>/dev/null || true
   rm -f "$PLIST" "$BIN"
   defaults delete com.apple.screencapture location 2>/dev/null || true
+  defaults delete com.apple.screencapture show-thumbnail 2>/dev/null || true
   killall SystemUIServer 2>/dev/null || true
   echo "removed. $DEST (with your screenshots) left alone"
 }

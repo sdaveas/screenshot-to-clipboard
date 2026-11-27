@@ -23,10 +23,15 @@ Requires macOS 13+. Nothing to install — `osascript`, `sips`, `find`, `stat` a
 | Thing | Value |
 |---|---|
 | Screenshot destination | `~/Screenshots` (was `~/Desktop`) |
-| Script | `~/.local/bin/screenshot-to-clipboard` |
+| Script | `~/.local/bin/screenshot-to-clipboard` → **symlink into this repo** |
 | LaunchAgent | `~/Library/LaunchAgents/com.stelios.screenshot-clipboard.plist` |
+| Thumbnail | `com.apple.screencapture show-thumbnail` = false |
 
-`./install.sh uninstall` reverts all three. Your screenshots stay in `~/Screenshots`.
+`./install.sh uninstall` reverts all four. Your screenshots stay in `~/Screenshots`.
+
+The repo is the source of truth: the live script is a symlink to `bin/screenshot-to-clipboard`,
+so editing the repo edits what launchd runs. Only the LaunchAgent is generated (launchd
+cannot expand `$HOME` inside `ProgramArguments`), and it is rewritten on every install.
 
 ## Why the folder move
 
@@ -36,15 +41,22 @@ If captures still land on the Desktop, the Screenshot app (`⌘⇧5`) is overrid
 
 ## How it works
 
-`launchd` `WatchPaths` on `~/Screenshots` (FSEvents — no daemon, no polling loop) forks the script when the folder changes. The script picks the newest image, ignores files older than 60s so unrelated folder changes don't re-copy, and does:
+A resident `launchd` job (`KeepAlive`) runs `screenshot-to-clipboard --watch`, which polls the
+folder's mtime every 0.3s. When a new image appears it waits for the file size to settle, then
+puts **both** the PNG bytes and the file path on the pasteboard — GUI apps take the image,
+terminals paste the path. `sips` converts first for jpg/heic captures.
 
-```sh
-osascript -e "set the clipboard to (read (POSIX file \"$newest\") as «class PNGf»)"
-```
+Two delays, both gone:
 
-`«class PNGf»` is the pasteboard flavor, which is what makes apps see an image instead of a file reference. `sips` converts first for jpg/heic captures.
+- `WatchPaths` made launchd fork the job ~6s late. A resident watcher copies in ~0.3s.
+- The floating thumbnail holds the capture in a temp dir ~6s before saving it to disk. With
+  `show-thumbnail = false` the file lands instantly, so `⌘V` right after the shot gets it.
 
-Side effect: macOS shows a one-time `"sh" can run in the background` notification. Silence it in **System Settings → General → Login Items & Extensions → Allow in Background**.
+The `«class PNGf»`/`public.png` pasteboard flavor is what makes apps see an image instead of a
+file reference. A 90s staleness guard means unrelated folder changes don't re-copy an old capture.
+
+Side effect: macOS shows a one-time `"sh" can run in the background` notification. Silence it in
+**System Settings → General → Login Items & Extensions → Allow in Background**.
 
 ## Native alternatives
 
