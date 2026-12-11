@@ -10,6 +10,12 @@
 # ponytail: dir mtime as the change signal, poll every 0.3s, one stat each tick.
 set -u
 log() { echo "$(date '+%F %T') $*" >&2; }
+# non-blocking: a dialog would hang the resident watcher until dismissed
+notify() {
+  osascript -e 'on run argv' \
+    -e 'display notification (item 1 of argv) with title "Screenshot → clipboard" sound name "Basso"' \
+    -e 'end run' "$1" >/dev/null 2>&1 || log "notify failed (notifications off?)"
+}
 dir="$HOME/Screenshots"
 
 newest_shot() {
@@ -54,6 +60,14 @@ copy_shot() {
     sleep 0.05
   done
 
+  # a truncated or non-image file would be accepted by the pasteboard verbatim
+  # (sips exits 0 on junk and prints "pixelWidth: <nil>", so read its output)
+  if ! sips -g pixelWidth "$newest" 2>/dev/null | grep -q 'pixelWidth: [0-9]'; then
+    log "FAILED not a readable image: $newest (${size}B)"
+    notify "Couldn't read $newest as an image — skipped"
+    return 0
+  fi
+
   cc_start=$(osascript -l JavaScript -e 'ObjC.import("AppKit"); $.NSPasteboard.generalPasteboard.changeCount')
 
   if set_clip "$newest" "$text" 2>/dev/null; then
@@ -68,6 +82,7 @@ copy_shot() {
     log "copied image (converted)${text:+ + path}: $newest"
   else
     log "FAILED to copy: $newest (pasteboard was cc=$cc_start)"
+    notify "Couldn't put $newest on the clipboard — see /tmp/com.stelios.screenshot-clipboard.err"
   fi
   rm -f "$tmp"
   return 0
